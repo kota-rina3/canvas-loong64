@@ -35,10 +35,32 @@ jobs:
             apt-get update
             apt-get install -y --no-install-recommends \
               build-essential clang lld ninja-build cmake pkg-config \
-              python3 python3-setuptools python3-pip ca-certificates curl xz-utils git
+              python3 python3-setuptools ca-certificates curl xz-utils git
 
             # skia 的 git-sync-deps / gn 都直接调 python（无 python3 后缀）
             ln -sf "$(command -v python3)" /usr/local/bin/python
+
+            # gn：loong64 上没有任何预编译包（chrome-infra 只发 aarch64/amd64/arm64/x86_64，
+            # Debian 的 generate-ninja 也只构建 amd64/arm64/riscv64/ppc64el/s390x），
+            # 所以直接从 Debian 打包的 gn 源码 bootstrap 一个。
+            # 上游 src/gn/args.cc 已有 loongarch64 -> loong64 的 host_cpu 映射；
+            # build/gen.py 只要检测到 CXX 环境变量就跳过 CIPD 里 hermetic clang/sysroot 的下载，
+            # 直接用系统编译器，所以这里给 CXX=g++ 就能离线自举。
+            if ! command -v gn >/dev/null 2>&1; then
+              GN_SRC_VER="0.0~git20261103.2e3ba823"
+              curl -fsSL -o /tmp/gn-src.tar.gz \
+                "https://deb.debian.org/debian/pool/main/g/generate-ninja/generate-ninja_${GN_SRC_VER}.orig.tar.gz"
+              tar -xzf /tmp/gn-src.tar.gz -C /tmp
+              (
+                cd "/tmp/generate-ninja-${GN_SRC_VER}"
+                CXX=g++ LD=g++ AR=ar python3 build/gen.py --allow-warnings
+                ninja -C out -j"$(nproc)" gn
+                install -m755 out/gn /usr/local/bin/gn
+              )
+              rm -rf /tmp/gn-src.tar.gz "/tmp/generate-ninja-${GN_SRC_VER}"
+            fi
+            command -v gn
+            gn --version
 
             curl -fsSL "https://unofficial-builds.nodejs.org/download/release/v25.6.1/node-v25.6.1-linux-loong64.tar.xz" -o /tmp/node.tar.xz
             tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1
@@ -46,7 +68,6 @@ jobs:
             npm -v
 
             # Rust 1.100.1（rust-toolchain.toml 指定的版本）
-            # rustup 官方提供 loongarch64-unknown-linux-gnu 宿主包，可直接装
             curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
             . "$HOME/.cargo/env"
             rustup target add loongarch64-unknown-linux-gnu
@@ -54,14 +75,13 @@ jobs:
             rustc -V
 
             # 不要用 npm 装 yarn：npm 会解析根 package.json 的 workspaces，
-            # 撞上 e2e/*/package.json 里的 "workspace:*" 已 EUNSUPPORTEDPROTOCOL。
+            # 撞上 e2e/*/package.json 里的 "workspace:*" 报 EUNSUPPORTEDPROTOCOL。
             # 仓库自带 yarn 4.19.0 release（.yarnrc.yml 的 yarnPath），直接用 node 跑。
             node .yarn/releases/yarn-4.19.0.cjs install --immutable --mode=skip-build
 
-            # 从源码构建 libskia.a 到 skia/out/Static
-            # 注意：这里需要你改的源码补丁生效——
-            #   ① skia/bin/fetch-gn 的 cpu 映射（platform.machine() == loongarch64 会 KeyError）
-            #   ② scripts/skia-gn-args.cjs 的 switch 加 loongarch64-unknown-linux-gnu 分支
+            # 源码构建 libskia.a 到 skia/out/Static
+            # scripts/build-skia.js 会在 loong64 上跳过 fetch-gn 的预编译下载，
+            # 并用环境里的 gn 生成 bin/gn shim
             node scripts/build-skia.js
 
             # napi build -> skia.loongarch64-unknown-linux-gnu.node
