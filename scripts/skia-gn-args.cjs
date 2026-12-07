@@ -318,6 +318,12 @@ function buildGnArgs({
       cc = '"riscv64-linux-gnu-gcc"'
       cxx = '"riscv64-linux-gnu-g++"'
       break
+    case 'loongarch64-unknown-linux-gnu':
+      // Skia m152 knows this CPU (BUILD.gn: is_loong64) and Highway has LSX/LASX
+      // targets. Keep the default clang and the generic -march so the artifact
+      // runs on 3A5000/3A6000/2K2000 alike.
+      extraSkiaBuildFlag += ' target_cpu="loong64" target_os="linux"'
+      break
     case 'aarch64-pc-windows-msvc':
       extraSkiaBuildFlag += ' target_cpu=\\"arm64\\"'
       break
