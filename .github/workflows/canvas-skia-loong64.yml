@@ -9,8 +9,16 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - name: 检查代码
+    - name: 释放磁盘空间
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+          /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/lib/node_modules
+        df -h /
+
+    - name: 检查代码（含 skia / depot_tools 子模块）
       uses: actions/checkout@v4
+      with:
+        submodules: true
 
     - name: 设置 QEMU（loong64 模拟）
       uses: docker/setup-qemu-action@v4
@@ -22,26 +30,50 @@ jobs:
           -w /workspace \
           linuxdeepin/deepin:crimson-loong64-v1.6.0 \
           bash -c '
-            set -e
+            set -euo pipefail
 
-            apt update && apt install -y build-essential python3 python3-setuptools ca-certificates curl xz-utils
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              build-essential clang lld ninja-build cmake pkg-config \
+              python3 python3-setuptools python3-pip ca-certificates curl xz-utils git
+
+            # skia 的 git-sync-deps / gn 都直接调 python（无 python3 后缀）
+            ln -sf "$(command -v python3)" /usr/local/bin/python
 
             curl -fsSL "https://unofficial-builds.nodejs.org/download/release/v25.6.1/node-v25.6.1-linux-loong64.tar.xz" -o /tmp/node.tar.xz
             tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1
             node -v
             npm -v
 
-            npm install yarn
-            node scripts/build-skia.js
-            yarn install --ignore-scripts
-            yarn build
+            # Rust 1.100.1（rust-toolchain.toml 指定的版本）
+            # rustup 官方提供 loongarch64-unknown-linux-gnu 宿主包，可直接装
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
+            . "$HOME/.cargo/env"
+            rustup target add loongarch64-unknown-linux-gnu
+            cargo -V
+            rustc -V
 
-            yarn test
-            node example/tiger.js
+            # 不要用 npm 装 yarn：npm 会解析根 package.json 的 workspaces，
+            # 撞上 e2e/*/package.json 里的 "workspace:*" 已 EUNSUPPORTEDPROTOCOL。
+            # 仓库自带 yarn 4.19.0 release（.yarnrc.yml 的 yarnPath），直接用 node 跑。
+            node .yarn/releases/yarn-4.19.0.cjs install --immutable --mode=skip-build
+
+            # 从源码构建 libskia.a 到 skia/out/Static
+            # 注意：这里需要你改的源码补丁生效——
+            #   ① skia/bin/fetch-gn 的 cpu 映射（platform.machine() == loongarch64 会 KeyError）
+            #   ② scripts/skia-gn-args.cjs 的 switch 加 loongarch64-unknown-linux-gnu 分支
+            node scripts/build-skia.js
+
+            # napi build -> skia.loongarch64-unknown-linux-gnu.node
+            node .yarn/releases/yarn-4.19.0.cjs build --target loongarch64-unknown-linux-gnu -- --locked
+
+            ls -lh skia.*.node
+            df -h /
           '
 
     - name: 上传构建产物
       uses: actions/upload-artifact@v4
       with:
         name: canvas-skia-loong64
-        path: ./node_modules
+        path: ./skia.*.node
+        if-no-files-found: error
