@@ -93,7 +93,10 @@ function installGnWithoutPrebuilt() {
   if (!gn) {
     throw new Error(
       `No gn prebuilt exists for ${HOST_ARCH} and no local gn was found. ` +
-        'Install one (Debian/Ubuntu: apt install generate-ninja) or point GN_EXE at a gn binary.',
+        'Build one from https://deb.debian.org/debian/pool/main/g/generate-ninja/ ' +
+        '(CXX=g++ python3 build/gen.py --allow-warnings && ninja -C out gn), ' +
+        'install it as `gn` on PATH, or point GN_EXE at a gn binary. ' +
+        'Note that `apt install generate-ninja` only covers amd64/arm64/riscv64/ppc64el/s390x.',
     )
   }
   console.info(`Using local gn for ${HOST_ARCH}: ${gn}`)
