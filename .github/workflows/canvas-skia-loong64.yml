@@ -1,120 +1,435 @@
 name: canvas-skia-loong64
 
+# 为 LoongArch64（loong64 / Deepin 25 crimson）构建 @napi-rs/canvas。
+#
+# 与上游 CI.yaml 的区别：上游靠 scripts/release-skia-binary.mjs 下载官方预编译
+# libskia.a，而 loong64 没有任何预编译产物（chrome-infra 只发 amd64/arm64/x86_64，
+# gn 也没有 loong64 的 CIPD 包），所以这里必须在 loong64 容器里从源码编一遍 skia。
+#
+# 三个关键前提（脚本里都有对应处理，改脚本前先读一遍）：
+#   1. gn 需要自举：Debian 的 generate-ninja 只构建 amd64/arm64/riscv64/ppc64el/s390x，
+#      所以从 Debian 源码包 bootstrap 一个，装到 /usr/local/bin/gn 供
+#      scripts/build-skia.js 的 resolveHostGn() 发现。
+#   2. scripts/build-skia.js 在 host 不是 aarch64/amd64/arm64/x86_64 时会跳过
+#      fetch-gn 的预编译下载并写 bin/gn shim，同时置 GIT_SYNC_DEPS_SKIP_EMSDK=1
+#      （emsdk 没有 loong64 的 node）。这条路径依赖 skia/bin/fetch-gn 里的锚点，
+#      升级 skia 子模块后如果它报错，看 scripts/build-skia.js 的 installGnWithoutPrebuilt。
+#   3. 必须显式传 --target=loongarch64-unknown-linux-gnu：skia-gn-args.cjs 只在
+#      命中这个 triple 时才写 target_cpu="loong64" target_os="linux"。
+
 on:
   workflow_dispatch:
+    inputs:
+      node_version:
+        description: 'loong64 Node.js 版本（unofficial-builds 的 release tag）'
+        required: false
+        default: 'v25.6.1'
+      image:
+        description: '构建容器镜像，必须是 linux/loong64'
+        required: false
+        default: 'linuxdeepin/deepin:crimson-loong64-v1.6.0'
+      ccache:
+        description: '启用 ccache（首次更慢，重跑快很多）'
+        type: boolean
+        default: true
+      release_tag:
+        description: '填了 tag 就把 .node 上传到该 Release（留空只产出 artifact）'
+        required: false
+        default: ''
+  # 想让 main 上的改动自动重编，取消下面注释即可（注意单次跑满可能 4~6 小时）
+  # push:
+  #   branches: [main]
+  #   paths:
+  #     - 'skia-c/**'
+  #     - 'scripts/**'
+  #     - '.github/workflows/canvas-skia-loong64.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TARGET: loongarch64-unknown-linux-gnu
+  APP_NAME: skia
 
 jobs:
   build:
     name: 编译构建 (loong64)
     runs-on: ubuntu-latest
+    # GitHub 托管 runner 的硬上限是 6 小时；QEMU 下整条链大约 4~5 小时，
+    # 留一点余量但不要设成 360，否则超时会被直接 kill 而拿不到日志。
+    timeout-minutes: 350
+    permissions:
+      contents: write
 
     steps:
-    - name: 释放磁盘空间
-      run: |
-        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-          /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/lib/node_modules
-        df -h /
+      - name: 释放磁盘空间
+        run: |
+          set -euo pipefail
+          # skia 源码 + 第三方依赖 + 静态库 + ccache 很容易吃掉 30G，
+          # runner 默认的 14G 空闲空间不够。
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/local/lib/node_modules /opt/az /usr/share/swift
+          sudo apt-get clean
+          df -h /
 
-    - name: 检查代码（含 skia / depot_tools 子模块）
-      uses: actions/checkout@v4
-      with:
-        submodules: true
+      - name: 检出源码（含 skia / depot_tools 子模块）
+        uses: actions/checkout@v4
+        with:
+          # skia 的 third_party 由 DEPS + git-sync-deps 管理，不是 git 子模块，
+          # 所以这里只需要顶层两个子模块。
+          submodules: true
+          fetch-depth: 1
 
-    - name: 缓存 skia 第三方依赖（third_party/externals）
-      uses: actions/cache@v4
-      with:
-        path: skia/third_party/externals
-        key: skia-externals-${{ hashFiles('skia/DEPS') }}
-        restore-keys: |
-          skia-externals-
+      - name: 缓存 skia 第三方依赖（third_party/externals）
+        uses: actions/cache@v4
+        with:
+          path: skia/third_party/externals
+          key: skia-externals-${{ hashFiles('skia/DEPS') }}
+          restore-keys: |
+            skia-externals-
 
-    - name: 设置 QEMU（loong64 模拟）
-      uses: docker/setup-qemu-action@v4
+      - name: 缓存 ccache
+        if: ${{ inputs.ccache }}
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          # skia 的编译单元由 DEPS 版本 + gn 参数共同决定，两者都进 key
+          key: ccache-loong64-${{ hashFiles('skia/DEPS', 'scripts/skia-gn-args.cjs') }}
+          restore-keys: |
+            ccache-loong64-
 
-    - name: 在 deepin-loong64 容器中编译
-      run: |
-        docker run --platform linux/loong64 \
-          -v "${{ github.workspace }}:/workspace" \
-          -w /workspace \
-          linuxdeepin/deepin:crimson-loong64-v1.6.0 \
-          bash -c '
-            set -euo pipefail
+      - name: 注册 loong64 binfmt
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: loong64
 
-            apt-get update
-            apt-get install -y --no-install-recommends \
-              build-essential clang lld ninja-build cmake pkg-config \
-              python3 python3-setuptools ca-certificates curl xz-utils git
+      - name: 确认容器可执行 loong64
+        env:
+          IMAGE: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/loong64 "${IMAGE:-linuxdeepin/deepin:crimson-loong64-v1.6.0}" \
+            sh -c 'uname -m; cat /etc/os-release | head -3'
 
-            # skia 的 git-sync-deps / gn 都直接调 python（无 python3 后缀）
-            ln -sf "$(command -v python3)" /usr/local/bin/python
+      - name: 生成容器内构建脚本
+        # 把长脚本落到文件里再挂进容器，比在 run: 里套一层单引号好维护得多，
+        # 也避免 YAML 里引号/反斜杠打架。
+        run: |
+          mkdir -p .github
+          cat > .github/loong64-build.sh <<'BUILD_SCRIPT'
+          #!/usr/bin/env bash
+          # 在 linux/loong64 容器内执行（root）。所有路径都在 /workspace 下。
+          set -euo pipefail
 
-            # 容器里以 root 运行，而 workspace 归 runner 用户所有，
-            # git 会以 dubious ownership 拒绝在已有仓库里操作
-            git config --global --add safe.directory "*"
+          TARGET="${TARGET:-loongarch64-unknown-linux-gnu}"
+          NODE_VERSION="${NODE_VERSION:-v25.6.1}"
+          ENABLE_CCACHE="${ENABLE_CCACHE:-1}"
 
-            # skia 的 DEPS 里几十个仓库都在 *.googlesource.com 上，之前并发 clone
-            # 时整批出现「Send failure: Broken pipe」（连接被中间设备批量重置）。
-            # 关掉 HTTP/2 多路复用、加大缓冲、放宽低速判定，配合脚本里的串行 + 重试。
-            git config --global http.version HTTP/1.1
-            git config --global http.postBuffer 524288000
-            git config --global http.lowSpeedLimit 1000
-            git config --global http.lowSpeedTime 60
-            git config --global advice.detachedHead false
+          export DEBIAN_FRONTEND=noninteractive
 
-            # gn：loong64 上没有任何预编译包（chrome-infra 只发 aarch64/amd64/arm64/x86_64，
-            # Debian 的 generate-ninja 也只构建 amd64/arm64/riscv64/ppc64el/s390x），
-            # 所以直接从 Debian 打包的 gn 源码 bootstrap 一个。
-            # 上游 src/gn/args.cc 已有 loongarch64 -> loong64 的 host_cpu 映射；
-            # build/gen.py 只要检测到 CXX 环境变量就跳过 CIPD 里 hermetic clang/sysroot 的下载，
-            # 直接用系统编译器，所以这里给 CXX=g++ 就能离线自举。
-            if ! command -v gn >/dev/null 2>&1; then
-              GN_SRC_VER="0.0~git20261103.2e3ba823"
-              curl -fsSL -o /tmp/gn-src.tar.gz \
-                "https://deb.debian.org/debian/pool/main/g/generate-ninja/generate-ninja_${GN_SRC_VER}.orig.tar.gz"
-              tar -xzf /tmp/gn-src.tar.gz -C /tmp
-              (
-                cd "/tmp/generate-ninja-${GN_SRC_VER}"
-                CXX=g++ LD=g++ AR=ar python3 build/gen.py --allow-warnings
-                ninja -C out -j"$(nproc)" gn
-                install -m755 out/gn /usr/local/bin/gn
-              )
-              rm -rf /tmp/gn-src.tar.gz "/tmp/generate-ninja-${GN_SRC_VER}"
+          echo "::group::apt 依赖"
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential clang lld ninja-build cmake pkg-config \
+            python3 python3-setuptools ca-certificates curl xz-utils git \
+            file fonts-dejavu-core
+          # ccache 是可选优化，仓库里没有就退化成普通编译，不要因此失败
+          apt-get install -y --no-install-recommends ccache || true
+          apt-get clean
+          echo "::endgroup::"
+
+          # skia 的 git-sync-deps / gn / 生成的 ninja 规则里都直接调 `python`（无 3 后缀）
+          ln -sf "$(command -v python3)" /usr/local/bin/python
+
+          # 容器里是 root，workspace 归 runner 用户所有，git 会以 dubious ownership 拒绝操作
+          git config --global --add safe.directory '*'
+          # *.googlesource.com 上几十个仓库并发 clone 时容易被中间设备批量重置
+          # （Send failure: Broken pipe）。关掉 HTTP/2 多路复用、加大缓冲、放宽低速判定。
+          git config --global http.version HTTP/1.1
+          git config --global http.postBuffer 524288000
+          git config --global http.lowSpeedLimit 1000
+          git config --global http.lowSpeedTime 60
+          git config --global advice.detachedHead false
+          git config --global core.compression 0
+
+          echo "::group::工具链版本"
+          clang --version | head -1
+          CLANG_MAJOR=$(clang --version | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -1)
+          echo "clang major = ${CLANG_MAJOR:-unknown}"
+          # skia m152 需要 C++20 + clang >= 17；deepin crimson 自带的 clang 一般够，
+          # 不够就退回安装 clang-19 并把它软链成 clang。
+          if [ -n "${CLANG_MAJOR:-}" ] && [ "$CLANG_MAJOR" -lt 17 ]; then
+            echo "clang ${CLANG_MAJOR} 过旧，尝试安装 clang-19"
+            apt-get install -y --no-install-recommends clang-19 lld-19
+            update-alternatives --install /usr/bin/clang clang /usr/bin/clang-19 100 || true
+            update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-19 100 || true
+            update-alternatives --install /usr/bin/lld lld /usr/bin/lld-19 100 || true
+            clang --version | head -1
+          fi
+          ninja --version
+          echo "::endgroup::"
+
+          if [ "$ENABLE_CCACHE" = "1" ] && command -v ccache >/dev/null 2>&1; then
+            echo "::group::ccache shim"
+            # skia 的 gn 用 cc="clang"/cxx="clang++" 从 PATH 取编译器，所以用同名 shim
+            # 把调用转发给 ccache 即可命中缓存，不用改 scripts/skia-gn-args.cjs。
+            REAL_CLANG="$(readlink -f "$(command -v clang)")"
+            REAL_CLANGXX="$(readlink -f "$(command -v clang++ || command -v clang)")"
+            mkdir -p /opt/ccache-bin
+            printf '#!/bin/sh\nexec /usr/bin/ccache %s "$@"\n' "$REAL_CLANG" > /opt/ccache-bin/clang
+            printf '#!/bin/sh\nexec /usr/bin/ccache %s "$@"\n' "$REAL_CLANGXX" > /opt/ccache-bin/clang++
+            chmod +x /opt/ccache-bin/clang /opt/ccache-bin/clang++
+            export PATH="/opt/ccache-bin:${PATH}"
+            export CCACHE_DIR="${CCACHE_DIR:-/ccache}"
+            export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-3G}"
+            export CCACHE_COMPRESS=1
+            export CCACHE_BASEDIR=/workspace
+            export CCACHE_NOHASHDIR=1
+            export CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_stat_mtime
+            ccache --max-size="$CCACHE_MAXSIZE"
+            ccache --version | head -1
+            echo "::endgroup::"
+          fi
+
+          echo "::group::自举 gn"
+          # loong64 上没有 gn 的预编译包：
+          #   chrome-infra 只发 aarch64/amd64/arm64/x86_64，
+          #   Debian 的 generate-ninja 也只构建 amd64/arm64/riscv64/ppc64el/s390x。
+          # 直接从 Debian 的 generate-ninja 源码包 bootstrap 一个。
+          # 上游 src/gn/args.cc 已有 loongarch64 -> loong64 的 host_cpu 映射；
+          # build/gen.py 只要检测到 CXX 就跳过 CIPD 里 hermetic clang/sysroot 的下载，
+          # 用系统编译器，所以给 CXX=g++ 就能离线自举。
+          if ! command -v gn >/dev/null 2>&1; then
+            # 版本号不写死：直接问 Debian pool 目录里最新的 orig.tar.gz
+            GN_TARBALL=$(curl -fsSL "https://deb.debian.org/debian/pool/main/g/generate-ninja/" \
+              | grep -oE 'generate-ninja_[^"]+\.orig\.tar\.gz' | sort -uV | tail -1)
+            if [ -z "${GN_TARBALL:-}" ]; then
+              echo "无法从 Debian pool 解析 generate-ninja 源码包名" >&2
+              exit 1
             fi
-            command -v gn
-            gn --version
+            echo "使用 ${GN_TARBALL}"
+            curl -fsSL --retry 5 --retry-delay 5 -o /tmp/gn-src.tar.gz \
+              "https://deb.debian.org/debian/pool/main/g/generate-ninja/${GN_TARBALL}"
+            rm -rf /tmp/gn-src
+            mkdir -p /tmp/gn-src
+            tar -xzf /tmp/gn-src.tar.gz -C /tmp/gn-src --strip-components=1
+            (
+              cd /tmp/gn-src
+              CXX=g++ LD=g++ AR=ar python3 build/gen.py --allow-warnings
+              ninja -C out -j"$(nproc)" gn
+              install -m755 out/gn /usr/local/bin/gn
+            )
+            rm -rf /tmp/gn-src /tmp/gn-src.tar.gz
+          fi
+          command -v gn
+          gn --version
+          echo "::endgroup::"
 
-            curl -fsSL "https://unofficial-builds.nodejs.org/download/release/v25.6.1/node-v25.6.1-linux-loong64.tar.xz" -o /tmp/node.tar.xz
-            tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1
-            node -v
-            npm -v
+          echo "::group::Node.js ${NODE_VERSION}"
+          # loong64 只有 unofficial-builds 有；官方 download 页面没有这个架构。
+          curl -fsSL --retry 5 --retry-delay 5 \
+            "https://unofficial-builds.nodejs.org/download/release/${NODE_VERSION}/node-${NODE_VERSION}-linux-loong64.tar.xz" \
+            -o /tmp/node.tar.xz
+          tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1
+          rm -f /tmp/node.tar.xz
+          node -v
+          npm -v
+          echo "::endgroup::"
 
-            # Rust 1.100.1（rust-toolchain.toml 指定的版本）
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
-            . "$HOME/.cargo/env"
-            rustup target add loongarch64-unknown-linux-gnu
-            cargo -V
-            rustc -V
+          echo "::group::Rust"
+          # 版本跟随 rust-toolchain.toml，不要在这里写死
+          RUST_CHANNEL=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' rust-toolchain.toml | head -1)
+          echo "rust channel = ${RUST_CHANNEL:-stable}"
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+          . "$HOME/.cargo/env"
+          rustup toolchain install "${RUST_CHANNEL:-stable}" --profile minimal --no-self-update
+          rustup target add "$TARGET" --toolchain "${RUST_CHANNEL:-stable}"
+          cargo -V
+          rustc -V
+          echo "::endgroup::"
 
-            # 不要用 npm 装 yarn：npm 会解析根 package.json 的 workspaces，
-            # 撞上 e2e/*/package.json 里的 "workspace:*" 报 EUNSUPPORTEDPROTOCOL。
-            # 仓库自带 yarn 4.19.0 release（.yarnrc.yml 的 yarnPath），直接用 node 跑。
-            node .yarn/releases/yarn-4.19.0.cjs install --immutable --mode=skip-build
+          echo "::group::yarn install"
+          # 不要用 npm 装 yarn：npm 会去解析根 package.json 的 workspaces，
+          # 撞上 e2e/*/package.json 里的 "workspace:*" 报 EUNSUPPORTEDPROTOCOL。
+          # 仓库自带 yarn release（.yarnrc.yml 的 yarnPath），直接用 node 跑。
+          YARN_RELEASE=$(sed -n 's/^yarnPath:[[:space:]]*//p' .yarnrc.yml | head -1)
+          echo "yarn release = ${YARN_RELEASE}"
+          node "$YARN_RELEASE" install --immutable --mode=skip-build
+          echo "::endgroup::"
 
-            # 源码构建 libskia.a 到 skia/out/Static
-            # scripts/build-skia.js 会在 loong64 上跳过 fetch-gn 的预编译下载，
-            # 并用环境里的 gn 生成 bin/gn shim
-            node scripts/build-skia.js
+          echo "::group::修补 skia 的 CommonWeights（libstdc++ std::to_array 兼容）"
+          # 报错现场（SkFontHost_FreeType.cpp:2271）：
+          #   error: call to implicitly-deleted default constructor of
+          #          'array<remove_cv_t<CommonWeights>, 25UL>'
+          #   error: object of type 'CommonWeights' cannot be assigned because its
+          #          copy assignment operator is implicitly deleted
+          #
+          # 根因不是 clang，也不是 skia 写错，而是这一版 libstdc++ 的 std::to_array
+          # 仍然是「先默认构造 array，再逐个拷贝赋值」的老实现（conforming 的版本是
+          # 用 index_sequence 直接聚合初始化）。CommonWeights 的两个成员都带 const，
+          # 默认构造和拷贝赋值都被隐式删除，老实现就走不通了。
+          #
+          # 上游 CI 一直用 -stdlib=libc++（skia-gn-args.cjs 里 x64/aarch64 都加了这个），
+          # libc++ 的 to_array 是 conforming 的，所以上游从来没暴露过这个坑。
+          #
+          # 处理：去掉两个成员的 const，并给默认成员初始值。
+          #   - 布局不变：指针 8B + int 4B + 4B 对齐 = sizeof 16，和原来完全一致，
+          #     所以下面 SkStrLCSearch 用 sizeof(CommonWeights) 步长从
+          #     &commonWeights[0].name 起索引的写法依然成立；
+          #   - 有默认值后默认构造是良构的，constexpr 求值也不会碰到未初始化成员。
+          python3 - <<'PATCH_PY'
+          import pathlib
+          import sys
 
-            # napi build -> skia.loongarch64-unknown-linux-gnu.node
-            node .yarn/releases/yarn-4.19.0.cjs build --target loongarch64-unknown-linux-gnu -- --locked
+          path = pathlib.Path('skia/src/ports/SkFontHost_FreeType.cpp')
+          src = path.read_text()
+          old = '            char const * const name;\n            int const weight;\n'
+          new = (
+              '            // patched by canvas-skia-loong64.yml: 去掉 const，让 libstdc++\n'
+              '            // 里「默认构造 + 拷贝赋值」版的 std::to_array 可用（布局不变）\n'
+              '            char const* name = nullptr;\n'
+              '            int weight = 0;\n'
+          )
+          if old in src:
+              path.write_text(src.replace(old, new, 1))
+              print('CommonWeights 已修补')
+          elif 'char const* name = nullptr;' in src:
+              print('CommonWeights 已是修补后的写法，跳过')
+          else:
+              sys.exit(
+                  'skia/src/ports/SkFontHost_FreeType.cpp 里找不到 CommonWeights 的旧写法，'
+                  'skia 子模块可能已升级。若编译仍报 std::to_array，请重新确认本补丁的锚点。'
+              )
+          PATCH_PY
+          # 顺手把 skia 里其它 std::to_array 用法打出来：万一还有别处撞同一个坑，
+          # 日志里能直接看到位置，不用再等一轮几小时的构建
+          grep -rn 'std::to_array' skia/src skia/include 2>/dev/null | head -20 || true
+          echo "::endgroup::"
 
-            ls -lh skia.*.node
-            df -h /
-          '
+          echo "::group::构建 libskia.a"
+          # --target 必须传：skia-gn-args.cjs 只在命中 loongarch64-unknown-linux-gnu 时
+          # 才写 target_cpu="loong64" target_os="linux"。
+          time node scripts/build-skia.js --target="$TARGET"
+          ls -lh skia/out/Static/libskia.a
+          echo "::endgroup::"
 
-    - name: 上传构建产物
-      uses: actions/upload-artifact@v4
-      with:
-        name: canvas-skia-loong64
-        path: ./skia.*.node
-        if-no-files-found: error
+          echo "::group::构建 napi 模块"
+          time node "$YARN_RELEASE" build --target "$TARGET" -- --locked
+          ls -lh "skia.${TARGET}.node"
+          echo "::endgroup::"
+
+          echo "::group::冒烟测试"
+          # 光链接成功不够：libskia.a 里的符号缺失只会在首次调用时炸，
+          # 所以真的 new 一个 canvas、画图、导 PNG，再把像素读回来。
+          cat > /tmp/smoke.cjs <<'SMOKE_EOF'
+          const assert = require('node:assert')
+          const fs = require('node:fs')
+          const { createCanvas, GlobalFonts } = require('/workspace/index.js')
+
+          const canvas = createCanvas(240, 120)
+          const ctx = canvas.getContext('2d')
+          ctx.fillStyle = '#0a84ff'
+          ctx.fillRect(0, 0, 240, 120)
+          ctx.fillStyle = '#ffffff'
+          ctx.font = '24px sans-serif'
+          ctx.fillText('loong64 OK', 20, 70)
+          ctx.strokeStyle = '#ffd60a'
+          ctx.lineWidth = 3
+          ctx.beginPath()
+          ctx.arc(200, 60, 24, 0, Math.PI * 2)
+          ctx.stroke()
+
+          const png = canvas.toBuffer('image/png')
+          assert.strictEqual(png.subarray(1, 4).toString('ascii'), 'PNG', 'PNG 魔数不对')
+          assert.ok(png.length > 1000, `PNG 太小：${png.length}`)
+          fs.writeFileSync('/tmp/smoke.png', png)
+
+          // 确认真的光栅化出白色文字（否则字体管理/光栅后端可能是坏的）
+          const { data } = ctx.getImageData(0, 0, 240, 120)
+          let white = 0
+          for (let i = 0; i < data.length; i += 4) {
+            if (data[i] > 240 && data[i + 1] > 240 && data[i + 2] > 240) white++
+          }
+          assert.ok(white > 50, `没画出文字，白色像素只有 ${white}`)
+
+          const pdf = canvas.toBuffer('application/pdf')
+          assert.strictEqual(pdf.subarray(0, 5).toString('ascii'), '%PDF-', 'PDF 头不对')
+
+          console.log(
+            `smoke ok: png=${png.length}B pdf=${pdf.length}B white_px=${white} fonts=${GlobalFonts.families.length}`,
+          )
+          SMOKE_EOF
+          node /tmp/smoke.cjs
+          echo "::endgroup::"
+
+          echo "::group::产物检查"
+          readelf -h "skia.${TARGET}.node" | grep -E 'Class|Machine'
+          echo '--- NEEDED ---'
+          readelf -d "skia.${TARGET}.node" | grep NEEDED || true
+          echo '--- 无版本号的强未定义符号（应为空）---'
+          readelf --dyn-syms -W "skia.${TARGET}.node" \
+            | awk '$7 == "UND" && $5 == "GLOBAL" && $8 != "" && $8 !~ /@/ && $8 !~ /^(napi_|node_api_)/ {print $8}' \
+            | sort -u
+          echo "::endgroup::"
+
+          df -h /
+          BUILD_SCRIPT
+          chmod +x .github/loong64-build.sh
+
+      - name: 在 loong64 容器中构建
+        env:
+          IMAGE: ${{ inputs.image }}
+          NODE_VERSION: ${{ inputs.node_version }}
+          ENABLE_CCACHE: ${{ inputs.ccache && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          mkdir -p .ccache
+          docker run --rm \
+            --platform linux/loong64 \
+            --user 0:0 \
+            -v "${PWD}:/workspace" \
+            -v "${PWD}/.ccache:/ccache" \
+            -e TARGET="$TARGET" \
+            -e NODE_VERSION="$NODE_VERSION" \
+            -e ENABLE_CCACHE="$ENABLE_CCACHE" \
+            -e CCACHE_DIR=/ccache \
+            -w /workspace \
+            "${IMAGE:-linuxdeepin/deepin:crimson-loong64-v1.6.0}" \
+            bash /workspace/.github/loong64-build.sh
+
+      - name: 修正产物属主
+        run: |
+          set -euo pipefail
+          # 容器内是 root，产物/ccache 目录会变成 root 所有，
+          # 后面 upload-artifact 和 cache 保存都要以 runner 身份读
+          sudo chown -R "$(id -u):$(id -g)" .ccache || true
+          sudo chown "$(id -u):$(id -g)" skia.*.node
+          ls -lh skia.*.node
+
+      - name: 校验产物架构
+        run: |
+          set -euo pipefail
+          file skia.*.node
+          # 防呆：如果哪天 binfmt 或 --target 掉了，产物会变成 x86_64
+          file skia.*.node | grep -qi 'loongarch\|loong' \
+            || { echo '::error::产物不是 LoongArch64'; exit 1; }
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: canvas-skia-loong64
+          path: ./skia.*.node
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布到 Release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: canvas skia ${{ inputs.release_tag }} (loong64)
+          files: ./skia.*.node
+          fail_on_unmatched_files: true
+          generate_release_notes: true
