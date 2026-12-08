@@ -304,61 +304,106 @@ jobs:
           hdr = pathlib.Path(sys.argv[1])
           src = hdr.read_text()
 
+          # 上一版按函数签名 'to_array(_Tp (&__a)[_Nm])' 定位，结果两次都打印
+          # 'already'（误判成已修补而跳过），编译仍报 array:470/475 —— 说明这版
+          # 头文件里该签名的**首次出现**不是报错的那一段（很可能是 C++23 的
+          # conforming 分支，函数体本来就含 index_sequence）。
+          #
+          # 现在改为按「老实现的代码特征」定位：只要某个函数体里出现
+          #     __arr._M_elems[__i] = ...
+          # 这种「先默认构造、再逐个赋值」的写法，就把它整体替换成 conforming 实现。
+          # 与签名顺序、#if 分支都无关，且天然幂等（换完就没有这个特征了）。
+          ASSIGN = '_M_elems[__i] ='
 
-          def patch(src, sig, move):
-              i = src.find(sig)
-              if i < 0:
-                  return src, 'missing'
-              start = src.index('{', i)
+
+          def body_span(text, pos):
+              """返回包住 pos 的最内层 {...} 的 (start, end)。"""
               depth = 0
-              end = -1
-              for j in range(start, len(src)):
-                  if src[j] == '{':
+              start = -1
+              for k in range(pos, -1, -1):
+                  if text[k] == '}':
                       depth += 1
-                  elif src[j] == '}':
+                  elif text[k] == '{':
+                      if depth == 0:
+                          start = k
+                          break
+                      depth -= 1
+              if start < 0:
+                  return None
+              depth = 0
+              for k in range(start, len(text)):
+                  if text[k] == '{':
+                      depth += 1
+                  elif text[k] == '}':
                       depth -= 1
                       if depth == 0:
-                          end = j
-                          break
-              if end < 0:
-                  sys.exit('大括号不匹配，放弃这次修补')
-              body = src[start:end + 1]
-              if 'make_index_sequence<_Nm>{}' in body:
-                  return src, 'already'
+                          return start, k
+              return None
+
+
+          def make_body(move):
               expr = 'std::move(__a[_Idx])' if move else '__a[_Idx]'
-              new = (
+              return (
                   '{\n'
-                  '      // patched by canvas-skia-loong64.yml: 换成 conforming 实现，\n'
-                  '      // 不再要求元素可默认构造 + 可拷贝赋值。\n'
+                  '      // patched: conforming 实现，不再要求元素可默认构造/可拷贝赋值\n'
                   '      return [&__a]<size_t... _Idx>(index_sequence<_Idx...>) {\n'
                   '        return array<remove_cv_t<_Tp>, _Nm>{{ ' + expr + '... }};\n'
                   '      }(make_index_sequence<_Nm>{});\n'
                   '    }'
               )
-              return src[:start] + new + src[end + 1:], 'patched'
 
 
-          results = []
-          for sig, move in (('to_array(_Tp (&__a)[_Nm])', False),
-                            ('to_array(_Tp (&&__a)[_Nm])', True)):
-              src, state = patch(src, sig, move)
-              results.append(state)
+          patched = 0
+          cursor = 0
+          while True:
+              idx = src.find(ASSIGN, cursor)
+              if idx < 0:
+                  break
+              span = body_span(src, idx)
+              if span is None:
+                  sys.exit('定位 to_array 的函数体失败：大括号不配对')
+              start, end = span
+              # 只处理 to_array：array::fill 之类成员也用 _M_elems[...] = 赋值，
+              # 所以要求「最近一个语句边界之后」出现过 to_array，避免误改别的函数。
+              head = src[max(0, start - 400):start]
+              boundary = max(head.rfind(';'), head.rfind('}'))
+              if 'to_array' not in head[boundary + 1:]:
+                  cursor = idx + 1
+                  continue
+              body = src[start:end + 1]
+              if 'make_index_sequence<_Nm>{}' in body:
+                  cursor = idx + 1
+                  continue
+              tail = src[idx:src.index(';', idx)]
+              src = src[:start] + make_body('std::move' in tail) + src[end + 1:]
+              patched += 1
+              cursor = start + 1
 
-          if results == ['missing', 'missing']:
-              sys.exit('这版 <array> 里找不到 to_array 的两个重载，补丁锚点失效')
-          if 'patched' in results:
-              # 替换体用了 index_sequence；GCC 13 的 <array> 会显式 include
-              # <bits/utility.h>（注释就写着 std::index_sequence），但这版老的未必有。
-              if '#include <bits/utility.h>' not in src:
+          if patched == 0:
+              if 'make_index_sequence<_Nm>{}' in src:
+                  print('to_array 已是 conforming 实现，跳过')
+              else:
+                  sys.exit('<array> 里没找到 to_array 的老实现（_M_elems[__i] = 赋值循环），'
+                           '补丁锚点失效：这版头文件可能换了写法，请把它的 to_array 段贴出来')
+          else:
+              # 替换体用到 index_sequence。GCC 13 的 <array> 会显式 include
+              # <bits/utility.h>（注释就写着 std::index_sequence），这版老的未必有；
+              # 按磁盘上真实存在的头来补，绝不 include 一个不存在的文件。
+              if '#include <bits/utility.h>' not in src and '#include <utility>' not in src:
+                  inc = ('#include <bits/utility.h>'
+                         if (hdr.parent / 'bits' / 'utility.h').exists()
+                         else '#include <utility>')
                   anchor = src.find('\nnamespace std')
                   if anchor < 0:
-                      sys.exit('<array> 里找不到 namespace std，无法补 <bits/utility.h>')
-                  src = (src[:anchor]
-                         + '\n#include <bits/utility.h>  // patched: std::index_sequence\n'
-                         + src[anchor:])
-                  print('已补上 #include <bits/utility.h>')
+                      sys.exit('<array> 里找不到 namespace std，无法插入 index_sequence 的头')
+                  src = src[:anchor] + '\n' + inc + '  // patched: std::index_sequence\n' + src[anchor:]
+                  print('已补上 ' + inc)
               hdr.write_text(src)
-          print('to_array 补丁结果 [左值, 右值] =', results)
+              print('to_array 已修补 %d 处' % patched)
+
+          for line in src.split('\n'):
+              if 'make_index_sequence<_Nm>{}' in line:
+                  print('  生效: ' + line.strip())
           ARRAY_PY
           # 编译自检：直接复刻两次报错的类型形态（const 成员 + const 函数指针成员）
           cat > /tmp/to_array_check.cpp <<'CPP_EOF'
