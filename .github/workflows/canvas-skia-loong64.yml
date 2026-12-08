@@ -20,6 +20,14 @@ jobs:
       with:
         submodules: true
 
+    - name: 缓存 skia 第三方依赖（third_party/externals）
+      uses: actions/cache@v4
+      with:
+        path: skia/third_party/externals
+        key: skia-externals-${{ hashFiles('skia/DEPS') }}
+        restore-keys: |
+          skia-externals-
+
     - name: 设置 QEMU（loong64 模拟）
       uses: docker/setup-qemu-action@v4
 
@@ -39,6 +47,19 @@ jobs:
 
             # skia 的 git-sync-deps / gn 都直接调 python（无 python3 后缀）
             ln -sf "$(command -v python3)" /usr/local/bin/python
+
+            # 容器里以 root 运行，而 workspace 归 runner 用户所有，
+            # git 会以 dubious ownership 拒绝在已有仓库里操作
+            git config --global --add safe.directory "*"
+
+            # skia 的 DEPS 里几十个仓库都在 *.googlesource.com 上，之前并发 clone
+            # 时整批出现「Send failure: Broken pipe」（连接被中间设备批量重置）。
+            # 关掉 HTTP/2 多路复用、加大缓冲、放宽低速判定，配合脚本里的串行 + 重试。
+            git config --global http.version HTTP/1.1
+            git config --global http.postBuffer 524288000
+            git config --global http.lowSpeedLimit 1000
+            git config --global http.lowSpeedTime 60
+            git config --global advice.detachedHead false
 
             # gn：loong64 上没有任何预编译包（chrome-infra 只发 aarch64/amd64/arm64/x86_64，
             # Debian 的 generate-ninja 也只构建 amd64/arm64/riscv64/ppc64el/s390x），
