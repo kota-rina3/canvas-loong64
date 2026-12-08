@@ -265,53 +265,139 @@ jobs:
           node "$YARN_RELEASE" install --immutable --mode=skip-build
           echo "::endgroup::"
 
-          echo "::group::修补 skia 的 CommonWeights（libstdc++ std::to_array 兼容）"
-          # 报错现场（SkFontHost_FreeType.cpp:2271）：
-          #   error: call to implicitly-deleted default constructor of
-          #          'array<remove_cv_t<CommonWeights>, 25UL>'
-          #   error: object of type 'CommonWeights' cannot be assigned because its
-          #          copy assignment operator is implicitly deleted
+          echo "::group::修补 libstdc++ 的 std::to_array"
+          # 同一类报错已经出现两次了：
+          #   SkFontHost_FreeType.cpp:2271  std::to_array<CommonWeights>({...})
+          #   SkSVGDOM.cpp:249             std::to_array<SortedDictionaryEntry<...>>({...})
+          # 都是
+          #   error: call to implicitly-deleted default constructor of 'array<..., N>'
+          #   error: object of type 'X' cannot be assigned because its copy assignment
+          #          operator is implicitly deleted
           #
-          # 根因不是 clang，也不是 skia 写错，而是这一版 libstdc++ 的 std::to_array
-          # 仍然是「先默认构造 array，再逐个拷贝赋值」的老实现（conforming 的版本是
-          # 用 index_sequence 直接聚合初始化）。CommonWeights 的两个成员都带 const，
-          # 默认构造和拷贝赋值都被隐式删除，老实现就走不通了。
+          # 根因不是 clang，也不是 skia 写错：容器里这版 libstdc++（头文件在
+          # /usr/include/c++/12/array）的 std::to_array 还是老实现——
+          # 「先默认构造 array，再逐个拷贝赋值」：
+          #     array<remove_cv_t<_Tp>, _Nm> __arr;        <- array:470
+          #     __arr._M_elems[__i] = __a[__i];            <- array:475
+          # 于是元素类型只要有 const 成员（默认构造 + 拷贝赋值都被隐式删除）就编不过。
+          # 上游 GCC 从 11.1 起所有版本的 to_array 都是 conforming 的（用
+          # index_sequence 直接聚合初始化），所以这是这版头文件自己的私货。
           #
-          # 上游 CI 一直用 -stdlib=libc++（skia-gn-args.cjs 里 x64/aarch64 都加了这个），
-          # libc++ 的 to_array 是 conforming 的，所以上游从来没暴露过这个坑。
-          #
-          # 处理：去掉两个成员的 const，并给默认成员初始值。
-          #   - 布局不变：指针 8B + int 4B + 4B 对齐 = sizeof 16，和原来完全一致，
-          #     所以下面 SkStrLCSearch 用 sizeof(CommonWeights) 步长从
-          #     &commonWeights[0].name 起索引的写法依然成立；
-          #   - 有默认值后默认构造是良构的，constexpr 求值也不会碰到未初始化成员。
-          python3 - <<'PATCH_PY'
+          # 逐个改 skia 源码治不了根：每撞一处就要再等几个小时。这里直接把 to_array
+          # 的函数体换成 conforming 实现，一次覆盖所有同类调用点（源码一行不动）。
+          # 改完立刻用一个复刻报错现场的 TU 编译验证——验不过就退出，
+          # 绝不会带着坏头文件跑进四小时的构建。
+          HDR=$(CCACHE_DISABLE=1 bash -c "echo '#include <array>' | clang++ -std=c++20 -x c++ -E -H - 2>&1 >/dev/null" \
+                | grep -oE '/[^ ]*/array$' | head -1 || true)
+          if [ -z "${HDR:-}" ]; then
+            HDR=$(ls /usr/include/c++/*/array 2>/dev/null | tail -1 || true)
+          fi
+          if [ -z "${HDR:-}" ]; then
+            echo "::error::找不到 <array> 头文件"
+            exit 1
+          fi
+          echo "array 头文件: ${HDR}"
+          python3 - "$HDR" <<'ARRAY_PY'
           import pathlib
           import sys
 
-          path = pathlib.Path('skia/src/ports/SkFontHost_FreeType.cpp')
-          src = path.read_text()
-          old = '            char const * const name;\n            int const weight;\n'
-          new = (
-              '            // patched by canvas-skia-loong64.yml: 去掉 const，让 libstdc++\n'
-              '            // 里「默认构造 + 拷贝赋值」版的 std::to_array 可用（布局不变）\n'
-              '            char const* name = nullptr;\n'
-              '            int weight = 0;\n'
-          )
-          if old in src:
-              path.write_text(src.replace(old, new, 1))
-              print('CommonWeights 已修补')
-          elif 'char const* name = nullptr;' in src:
-              print('CommonWeights 已是修补后的写法，跳过')
-          else:
-              sys.exit(
-                  'skia/src/ports/SkFontHost_FreeType.cpp 里找不到 CommonWeights 的旧写法，'
-                  'skia 子模块可能已升级。若编译仍报 std::to_array，请重新确认本补丁的锚点。'
+          hdr = pathlib.Path(sys.argv[1])
+          src = hdr.read_text()
+
+
+          def patch(src, sig, move):
+              i = src.find(sig)
+              if i < 0:
+                  return src, 'missing'
+              start = src.index('{', i)
+              depth = 0
+              end = -1
+              for j in range(start, len(src)):
+                  if src[j] == '{':
+                      depth += 1
+                  elif src[j] == '}':
+                      depth -= 1
+                      if depth == 0:
+                          end = j
+                          break
+              if end < 0:
+                  sys.exit('大括号不匹配，放弃这次修补')
+              body = src[start:end + 1]
+              if 'make_index_sequence<_Nm>{}' in body:
+                  return src, 'already'
+              expr = 'std::move(__a[_Idx])' if move else '__a[_Idx]'
+              new = (
+                  '{\n'
+                  '      // patched by canvas-skia-loong64.yml: 换成 conforming 实现，\n'
+                  '      // 不再要求元素可默认构造 + 可拷贝赋值。\n'
+                  '      return [&__a]<size_t... _Idx>(index_sequence<_Idx...>) {\n'
+                  '        return array<remove_cv_t<_Tp>, _Nm>{{ ' + expr + '... }};\n'
+                  '      }(make_index_sequence<_Nm>{});\n'
+                  '    }'
               )
-          PATCH_PY
-          # 顺手把 skia 里其它 std::to_array 用法打出来：万一还有别处撞同一个坑，
-          # 日志里能直接看到位置，不用再等一轮几小时的构建
-          grep -rn 'std::to_array' skia/src skia/include 2>/dev/null | head -20 || true
+              return src[:start] + new + src[end + 1:], 'patched'
+
+
+          results = []
+          for sig, move in (('to_array(_Tp (&__a)[_Nm])', False),
+                            ('to_array(_Tp (&&__a)[_Nm])', True)):
+              src, state = patch(src, sig, move)
+              results.append(state)
+
+          if results == ['missing', 'missing']:
+              sys.exit('这版 <array> 里找不到 to_array 的两个重载，补丁锚点失效')
+          if 'patched' in results:
+              # 替换体用了 index_sequence；GCC 13 的 <array> 会显式 include
+              # <bits/utility.h>（注释就写着 std::index_sequence），但这版老的未必有。
+              if '#include <bits/utility.h>' not in src:
+                  anchor = src.find('\nnamespace std')
+                  if anchor < 0:
+                      sys.exit('<array> 里找不到 namespace std，无法补 <bits/utility.h>')
+                  src = (src[:anchor]
+                         + '\n#include <bits/utility.h>  // patched: std::index_sequence\n'
+                         + src[anchor:])
+                  print('已补上 #include <bits/utility.h>')
+              hdr.write_text(src)
+          print('to_array 补丁结果 [左值, 右值] =', results)
+          ARRAY_PY
+          # 编译自检：直接复刻两次报错的类型形态（const 成员 + const 函数指针成员）
+          cat > /tmp/to_array_check.cpp <<'CPP_EOF'
+          #include <array>
+          #include <cstddef>
+          #include <utility>
+
+          struct ConstMembers {
+              char const* const name;
+              int const weight;
+          };
+
+          template <typename T>
+          struct Entry {
+              const char* const fKey;
+              const T fValue;
+          };
+
+          static int f0() { return 0; }
+          static int f1() { return 1; }
+
+          static constexpr auto kWeights = std::to_array<ConstMembers>({
+              {"a", 1}, {"b", 2},
+          });
+
+          static constexpr auto kEntries = std::to_array<Entry<int (*)()>>({
+              {"zero", &f0}, {"one", &f1},
+          });
+
+          static_assert(kWeights.size() == 2);
+          static_assert(kEntries.size() == 2);
+          static_assert(kWeights[1].weight == 2);
+
+          int main() { return kWeights[0].weight; }
+          CPP_EOF
+          clang++ -std=c++20 -fsyntax-only /tmp/to_array_check.cpp
+          echo "std::to_array 自检通过"
+          # 顺便列出 skia 里所有 std::to_array 调用点，方便下次一眼确认覆盖面
+          grep -rn 'std::to_array' skia/src skia/include skia/modules 2>/dev/null | head -20 || true
           echo "::endgroup::"
 
           echo "::group::限制 git-sync-deps 并发"
