@@ -299,46 +299,46 @@ jobs:
           echo "array 头文件: ${HDR}"
           python3 - "$HDR" <<'ARRAY_PY'
           import pathlib
+          import re
           import sys
 
           hdr = pathlib.Path(sys.argv[1])
           src = hdr.read_text()
 
-          # 上一版按函数签名 'to_array(_Tp (&__a)[_Nm])' 定位，结果两次都打印
-          # 'already'（误判成已修补而跳过），编译仍报 array:470/475 —— 说明这版
-          # 头文件里该签名的**首次出现**不是报错的那一段（很可能是 C++23 的
-          # conforming 分支，函数体本来就含 index_sequence）。
+          # 前两版都栽在「定位」上，记录一下教训：
+          #   1) 按签名 src.find('to_array(_Tp (&__a)[_Nm])') 定位 → 命中的是该签名
+          #      在文件里第一次出现的位置（不是报错的那段），配合「函数体里有
+          #      index_sequence 就算已修」的判定，直接假 already 跳过。
+          #   2) 按 '__arr._M_elems[__i] =' 反查最近的 {...} → GCC 12 的 loop 版本
+          #      外面还包了一层
+          #          if (__builtin_is_constant_evaluated()) { for (...) __arr._M_elems[__i] = ...; }
+          #      大括号配对拿到的是这个**内层**块而不是函数体，外层守卫于是判定
+          #      「函数体里没有 to_array」，一处都没改，还打印「已是 conforming」。
           #
-          # 现在改为按「老实现的代码特征」定位：只要某个函数体里出现
-          #     __arr._M_elems[__i] = ...
-          # 这种「先默认构造、再逐个赋值」的写法，就把它整体替换成 conforming 实现。
-          # 与签名顺序、#if 分支都无关，且天然幂等（换完就没有这个特征了）。
+          # 这一版不再猜：直接枚举所有 to_array 的**定义**（正则 + 排除
+          # __to_array），取签名右括号之后、分号之前的那个 '{' 作为函数体起点，
+          # 立刻做大括号配对得到完整函数体。是不是要修，看函数体里有没有
+          # '__arr._M_elems[__i] ='（老实现的逐个赋值），与 #if 分支、内层块、
+          # 签名写法都无关。
+          SIG = re.compile(r'(?<![\w_])to_array\s*\(')
           ASSIGN = '_M_elems[__i] ='
+          MARK = 'make_index_sequence<_Nm>{}'
 
 
-          def body_span(text, pos):
-              """返回包住 pos 的最内层 {...} 的 (start, end)。"""
+          def line_of(text, pos):
+              return text.count('\n', 0, pos) + 1
+
+
+          def brace_end(text, open_pos):
               depth = 0
-              start = -1
-              for k in range(pos, -1, -1):
-                  if text[k] == '}':
-                      depth += 1
-                  elif text[k] == '{':
-                      if depth == 0:
-                          start = k
-                          break
-                      depth -= 1
-              if start < 0:
-                  return None
-              depth = 0
-              for k in range(start, len(text)):
+              for k in range(open_pos, len(text)):
                   if text[k] == '{':
                       depth += 1
                   elif text[k] == '}':
                       depth -= 1
                       if depth == 0:
-                          return start, k
-              return None
+                          return k
+              return -1
 
 
           def make_body(move):
@@ -356,54 +356,78 @@ jobs:
           patched = 0
           cursor = 0
           while True:
-              idx = src.find(ASSIGN, cursor)
-              if idx < 0:
+              m = SIG.search(src, cursor)
+              if not m:
                   break
-              span = body_span(src, idx)
-              if span is None:
-                  sys.exit('定位 to_array 的函数体失败：大括号不配对')
-              start, end = span
-              # 只处理 to_array：array::fill 之类成员也用 _M_elems[...] = 赋值，
-              # 所以要求「最近一个语句边界之后」出现过 to_array，避免误改别的函数。
-              head = src[max(0, start - 400):start]
-              boundary = max(head.rfind(';'), head.rfind('}'))
-              if 'to_array' not in head[boundary + 1:]:
-                  cursor = idx + 1
+              ob = src.find('{', m.end())
+              if ob < 0:
+                  break
+              # 签名与 '{' 之间出现 ';' → 这是声明或调用，不是定义
+              semi = src.find(';', m.end())
+              if 0 <= semi < ob:
+                  cursor = m.end()
                   continue
-              body = src[start:end + 1]
-              if 'make_index_sequence<_Nm>{}' in body:
-                  cursor = idx + 1
+              cb = brace_end(src, ob)
+              if cb < 0:
+                  sys.exit('to_array 的函数体大括号不配对，放弃修补')
+              body = src[ob:cb + 1]
+              if ASSIGN not in body or MARK in body:
+                  cursor = cb + 1
                   continue
-              tail = src[idx:src.index(';', idx)]
-              src = src[:start] + make_body('std::move' in tail) + src[end + 1:]
+              # 左右值重载：右值版本的循环里是 std::move(__a[__i])
+              move = 'std::move(__a[__i])' in body
+              ln = line_of(src, ob)
+              src = src[:ob] + make_body(move) + src[cb + 1:]
               patched += 1
-              cursor = start + 1
+              print('  已修补 to_array（第 %d 行，%s值重载）' % (ln, '右' if move else '左'))
+
+          # 复核：改完不该再有任何 to_array 函数体里留着老实现
+          leftover = []
+          cursor = 0
+          while True:
+              m = SIG.search(src, cursor)
+              if not m:
+                  break
+              ob = src.find('{', m.end())
+              semi = src.find(';', m.end())
+              if ob < 0:
+                  break
+              if 0 <= semi < ob:
+                  cursor = m.end()
+                  continue
+              cb = brace_end(src, ob)
+              if cb < 0:
+                  break
+              if ASSIGN in src[ob:cb + 1]:
+                  leftover.append(line_of(src, ob))
+              cursor = cb + 1
+
+          if leftover:
+              sys.exit('还有 to_array 保留着老实现（第 %s 行），补丁未覆盖，放弃'
+                       % ', '.join(map(str, leftover)))
 
           if patched == 0:
-              if 'make_index_sequence<_Nm>{}' in src:
+              if MARK in src:
                   print('to_array 已是 conforming 实现，跳过')
               else:
-                  sys.exit('<array> 里没找到 to_array 的老实现（_M_elems[__i] = 赋值循环），'
-                           '补丁锚点失效：这版头文件可能换了写法，请把它的 to_array 段贴出来')
-          else:
+                  sys.exit('<array> 里既没有 conforming 的 to_array，也没有可识别的老实现，'
+                           '补丁锚点失效：请把这个头的 to_array 段贴出来')
+          elif '#include <bits/utility.h>' not in src and '#include <utility>' not in src:
               # 替换体用到 index_sequence。GCC 13 的 <array> 会显式 include
               # <bits/utility.h>（注释就写着 std::index_sequence），这版老的未必有；
               # 按磁盘上真实存在的头来补，绝不 include 一个不存在的文件。
-              if '#include <bits/utility.h>' not in src and '#include <utility>' not in src:
-                  inc = ('#include <bits/utility.h>'
-                         if (hdr.parent / 'bits' / 'utility.h').exists()
-                         else '#include <utility>')
-                  anchor = src.find('\nnamespace std')
-                  if anchor < 0:
-                      sys.exit('<array> 里找不到 namespace std，无法插入 index_sequence 的头')
-                  src = src[:anchor] + '\n' + inc + '  // patched: std::index_sequence\n' + src[anchor:]
-                  print('已补上 ' + inc)
-              hdr.write_text(src)
-              print('to_array 已修补 %d 处' % patched)
+              inc = ('#include <bits/utility.h>'
+                     if (hdr.parent / 'bits' / 'utility.h').exists()
+                     else '#include <utility>')
+              anchor = src.find('\nnamespace std')
+              if anchor < 0:
+                  sys.exit('<array> 里找不到 namespace std，无法插入 index_sequence 的头')
+              src = src[:anchor] + '\n' + inc + '  // patched: std::index_sequence\n' + src[anchor:]
+              print('已补上 ' + inc)
 
-          for line in src.split('\n'):
-              if 'make_index_sequence<_Nm>{}' in line:
-                  print('  生效: ' + line.strip())
+          if patched:
+              hdr.write_text(src)
+              print('to_array 共修补 %d 处' % patched)
           ARRAY_PY
           # 编译自检：直接复刻两次报错的类型形态（const 成员 + const 函数指针成员）
           cat > /tmp/to_array_check.cpp <<'CPP_EOF'
