@@ -151,7 +151,13 @@ jobs:
           git config --global http.postBuffer 524288000
           git config --global http.lowSpeedLimit 1000
           git config --global http.lowSpeedTime 60
+          # 单连接不排队：配合下面的有界并发，把「同时在飞」的请求数压到最低
+          git config --global http.maxRequests 1
+          git config --global submodule.fetchJobs 1
           git config --global advice.detachedHead false
+          git config --global advice.defaultBranchName false
+          # 几十个仓库反复 clone，后台 gc 会和 clone 抢 IO
+          git config --global gc.auto 0
           git config --global core.compression 0
 
           echo "::group::工具链版本"
@@ -308,10 +314,99 @@ jobs:
           grep -rn 'std::to_array' skia/src skia/include 2>/dev/null | head -20 || true
           echo "::endgroup::"
 
+          echo "::group::限制 git-sync-deps 并发"
+          # 上一次的现场：
+          #   warning: You appear to have cloned an empty repository.        ← 反复出现
+          #   fatal: unable to access 'https://chromium.googlesource.com/...': Send failure: Broken pipe
+          #   Exception: Thread failure detected
+          #
+          # skia/tools/git-sync-deps 的 multithread() 是「给每个依赖起一个线程、全部
+          # 同时开跑」——50 多个仓库一起 clone。googlesource 会限流：一部分请求返回空的
+          # ref 列表（于是 git clone --no-checkout 出来一个空仓库，就是那行 warning），
+          # 一部分直接被掐断（Broken pipe）。脚本本身没有 --threads 参数，也没有对应
+          # 环境变量，只能改它。改成有界线程池，默认 2 个并发。
+          python3 - <<'GSD_PY'
+          import pathlib
+          import sys
+
+          path = pathlib.Path('skia/tools/git-sync-deps')
+          src = path.read_text()
+          ANCHOR = 'def multithread(function, list_of_arg_lists):'
+          if 'GIT_SYNC_DEPS_THREADS' in src:
+              print('git-sync-deps 已是限流写法，跳过')
+          elif ANCHOR not in src or 'raise Exception("Thread failure detected")' not in src:
+              sys.exit(
+                  'skia/tools/git-sync-deps 结构变了，找不到 multithread() 的原始实现。'
+                  '请重新确认本补丁的锚点。'
+              )
+          else:
+              start = src.index(ANCHOR)
+              end = src.index('raise Exception("Thread failure detected")', start)
+              end = src.index('\n', end) + 1
+              new = '''def multithread(function, list_of_arg_lists):
+            """patched by canvas-skia-loong64.yml: 有界并发，避免 googlesource 限流。"""
+            import os
+            import traceback
+            from concurrent.futures import ThreadPoolExecutor
+            anything_failed = False
+            limit = max(1, int(os.environ.get('GIT_SYNC_DEPS_THREADS', '2')))
+            def run(args):
+              nonlocal anything_failed
+              try:
+                function(*args)
+              except Exception:
+                traceback.print_exc()
+                anything_failed = True
+            with ThreadPoolExecutor(max_workers=limit) as pool:
+              list(pool.map(run, list_of_arg_lists))
+            if anything_failed:
+              raise Exception("Thread failure detected")
+          '''
+              path.write_text(src[:start] + new + src[end:])
+              print('git-sync-deps 的 multithread() 已改为有界并发')
+          GSD_PY
+          # 改坏了就立刻报错，而不是等到几小时后在 ninja 里看到奇怪的错
+          python3 -c "import ast; ast.parse(open('skia/tools/git-sync-deps').read())"
+          export GIT_SYNC_DEPS_THREADS="${GIT_SYNC_DEPS_THREADS:-2}"
+          echo "GIT_SYNC_DEPS_THREADS=${GIT_SYNC_DEPS_THREADS}"
+          echo "::endgroup::"
+
           echo "::group::构建 libskia.a"
           # --target 必须传：skia-gn-args.cjs 只在命中 loongarch64-unknown-linux-gnu 时
           # 才写 target_cpu="loong64" target_os="linux"。
-          time node scripts/build-skia.js --target="$TARGET"
+          #
+          # 即便限了并发，googlesource 偶尔还是会掐一两个连接，而 git-sync-deps 是
+          # 幂等的（已经 checkout 到正确 commit 的仓库会直接跳过），所以做有限次重试。
+          # 只在「看着像同步/网络问题且 libskia.a 还没生成」时重试；
+          # 真正的编译错误立刻退出，别白等几个小时。
+          for attempt in 1 2 3; do
+            echo "--- build-skia 第 ${attempt}/3 次"
+            if node scripts/build-skia.js --target="$TARGET" 2>&1 | tee /tmp/build-skia.log; then
+              break
+            fi
+            # 注意不要用 'git-sync-deps' 当特征串：build-skia.js 一进来就用
+            # console.info 把这行命令原样打出来，任何失败都会命中它。
+            # 只认网络/同步失败自身的特征。
+            if [ -f skia/out/Static/libskia.a ] \
+              || ! grep -qE 'Thread failure detected|cloned an empty repository|Broken pipe|Send failure|RPC failed|early EOF|index-pack failed' /tmp/build-skia.log; then
+              echo "::error::失败不是出在依赖同步阶段，不再重试"
+              exit 1
+            fi
+            if [ "$attempt" = "3" ]; then
+              echo "::error::git-sync-deps 连续 3 次失败"
+              exit 1
+            fi
+            # 限流会留下空仓库或半个目录：rev-parse 拿不到 HEAD 的一律删掉。
+            # git-sync-deps 对「已存在的目录」不会再 clone，不删就会一直卡在那个坏状态。
+            for d in skia/third_party/externals/*/; do
+              [ -d "$d" ] || continue
+              if ! git -C "$d" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+                echo "  清理不完整目录 ${d}"
+                rm -rf "$d"
+              fi
+            done
+            sleep $((attempt * 20))
+          done
           ls -lh skia/out/Static/libskia.a
           echo "::endgroup::"
 
