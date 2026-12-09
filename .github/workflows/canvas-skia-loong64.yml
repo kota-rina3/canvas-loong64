@@ -265,26 +265,29 @@ jobs:
           node "$YARN_RELEASE" install --immutable --mode=skip-build
           echo "::endgroup::"
 
-          echo "::group::为 std::to_array 补 conforming 实现（不动系统头）"
-          # 这版 libstdc++（/usr/include/c++/12/array:470/475）的 std::to_array 还是
-          # 「先默认构造 array、再逐个拷贝赋值」的老实现。元素类型只要带 const 成员
-          # （skia 的 CommonWeights、SortedDictionaryEntry<...>），默认构造和拷贝赋值
-          # 都被隐式删除，必然编不过。上游 GCC 11.1 起就换成 index_sequence 聚合初始化，
-          # 上游 CI 又一直用 -stdlib=libc++，所以上游从没暴露过这个问题。
+          echo "::group::libstdc++ 兼容层（to_array / nullptr_t）"
+          # 这版 libstdc++（deepin/loongson 打包）和上游 libc++ 有两处差异，都是
+          # 上游 CI 用 -stdlib=libc++ 所以从没暴露过的：
+          #   a) <array> 的 std::to_array 还是「先默认构造 array、再逐个拷贝赋值」
+          #      的老实现（/usr/include/c++/12/array:470/475）。元素类型带 const 成员
+          #      时（CommonWeights、SortedDictionaryEntry<...>）默认构造与拷贝赋值
+          #      都被隐式删除，必然编不过；
+          #   b) nullptr_t 只在 namespace std 里声明（c++config.h:302），没有全局的
+          #      ::nullptr_t；skia 的 tests/Test.h:199 写的是不带限定的 nullptr_t。
           #
           # 前三版都在「文本修改系统头」上打转，全部卡在同一件事：这版头的版式
           # （#if 分支顺序、内层 if 块、缩进、是否已有 conforming 分支）只能靠猜，
           # 猜错就是静默跳过或改错位置。这次系统头一个字都不动：
           #   1) 写一个 compat 头，正常包含真正的 <array>，再在 namespace std 里补一份
-          #      conforming 的 canvas_compat_to_array；
+          #      conforming 的 canvas_compat_to_array，并在全局补 nullptr_t；
           #   2) 用宏把 to_array 改名成 canvas_compat_to_array，于是 skia 里所有
           #      std::to_array<X>({...}) 自动走到这份实现；
           #   3) 用编译器包装脚本给每个 C++ TU 强制 -include 这个头。
           # 不解析头文件、不依赖版式；坏的那个 to_array 依然在，但不会再被任何调用选中。
           mkdir -p /opt/compat
           cat > /opt/compat/canvas_array_compat.h <<'HDR_EOF'
-          // canvas-loong64：为 deepin/loongson 这版 libstdc++ 补一个 conforming 的
-          // std::to_array。只在 C++20 及以上生效，C++17 及以下完全惰性。
+          // canvas-loong64：libstdc++ 兼容层。只在 C++20 及以上生效，
+          // C++17 及以下完全惰性。由编译器包装脚本用 -include 注入。
           #if defined(__cplusplus) && __cplusplus >= 202002L
           #ifndef CANVAS_TO_ARRAY_COMPAT
           #define CANVAS_TO_ARRAY_COMPAT 1
@@ -294,6 +297,19 @@ jobs:
           #include <type_traits>
           #include <utility>
 
+          // ---- 1. 全局 ::nullptr_t ----
+          // libstdc++ 只在 namespace std 里声明 nullptr_t（c++config.h:302），
+          // 而 libc++ 额外提供全局的 ::nullptr_t。skia 的 tests/Test.h:199 用的是
+          // 不带限定的 nullptr_t：
+          //     using GpuContextType = nullptr_t;
+          // 上游一直用 -stdlib=libc++ 所以从没暴露。typedef 重声明同类型是合法的，
+          // 所以这行即使在别的实现上也是无害的。
+          typedef decltype(nullptr) nullptr_t;
+
+          // ---- 2. conforming 的 std::to_array ----
+          // 这版 <array> 的 to_array 是「先默认构造 array、再逐个拷贝赋值」的老实现，
+          // 元素类型带 const 成员时（skia 的 CommonWeights / SortedDictionaryEntry）
+          // 默认构造与拷贝赋值都被隐式删除，必然编不过。
           namespace std {
 
           template <typename _Tp, size_t _Nm>
@@ -387,10 +403,13 @@ jobs:
           static_assert(kEntries.size() == 2);
           static_assert(kWeights[1].weight == 2);
 
+          // 全局 ::nullptr_t 也必须可用（tests/Test.h:199 的写法）
+          static nullptr_t g_np = nullptr;
+
           int main() { return kWeights[0].weight; }
           CPP_EOF
           clang++ -std=c++20 -fsyntax-only /tmp/to_array_check.cpp
-          echo "std::to_array 自检通过"
+          echo "std::to_array / ::nullptr_t 自检通过"
 
           # 自检 2：C++17 的 C++ TU 和 C 的 TU 都不能被这个 compat 头影响
           printf '#include <array>\nint main() { return 0; }\n' > /tmp/cxx17_check.cpp
@@ -483,8 +502,22 @@ jobs:
             # 注意不要用 'git-sync-deps' 当特征串：build-skia.js 一进来就用
             # console.info 把这行命令原样打出来，任何失败都会命中它。
             # 只认网络/同步失败自身的特征。
-            if [ -f skia/out/Static/libskia.a ] \
-              || ! grep -qE 'Thread failure detected|cloned an empty repository|Broken pipe|Send failure|RPC failed|early EOF|index-pack failed' /tmp/build-skia.log; then
+            if [ -f skia/out/Static/libskia.a ]; then
+              echo "::error::libskia.a 已存在但构建失败，不再重试"
+              exit 1
+            fi
+            if ! grep -qE 'Thread failure detected|cloned an empty repository|Broken pipe|Send failure|RPC failed|early EOF|index-pack failed' /tmp/build-skia.log; then
+              # 编译错误。如果失败点**全部**落在 obj/tests/ 下，就只构建 skia 目标：
+              # 我们要的产物是 libskia.a，tests/ 是 skia 自测用的，对最终 .node 没用。
+              # 这版 libstdc++ 与 libc++ 的零星差异（nullptr_t 之类）会持续在 tests
+              # 里冒出来，不值得为它反复等整轮构建。
+              all_failed=$(grep -c '^FAILED: ' /tmp/build-skia.log || true)
+              test_failed=$(grep '^FAILED: ' /tmp/build-skia.log | grep -c 'obj/tests/' || true)
+              if [ "${all_failed:-0}" -gt 0 ] && [ "${all_failed:-0}" = "${test_failed:-0}" ]; then
+                echo "::warning::只有 tests/ 下的 TU 编译失败（${test_failed}/${all_failed}），改为只构建 skia 目标"
+                ( cd skia && ninja -C out/Static skia )
+                break
+              fi
               echo "::error::失败不是出在依赖同步阶段，不再重试"
               exit 1
             fi
