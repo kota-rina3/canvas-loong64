@@ -539,6 +539,91 @@ jobs:
           ls -lh skia/out/Static/libskia.a
           echo "::endgroup::"
 
+          echo "::group::Rust 链接器（gcc）"
+          # 报错现场：
+          #   error: linker `loongarch64-linux-gnu-gcc-13` not found
+          #   → could not compile `quote` / `proc-macro2` (build script)
+          #
+          # 关键点：这不是「缺 rust target」，也不是 skia 的事。build script 是
+          # **宿主**产物，编译完同样要链接成可执行文件，所以第一步就撞上链接器。
+          # 仓库 .cargo/config.toml 里并没有为 loongarch64 设 linker（只有 windows /
+          # x86_64 / aarch64 的条目），rustc 的 target 规格里也没有，于是它按默认
+          # 规则去要一个**带版本号**的驱动名 gcc-13；这个镜像里只有不带版本号的
+          # gcc / gcc-12，名字对不上就 No such file or directory。
+          #
+          # 两条腿一起走：
+          #   ① 用 CARGO_TARGET_<TRIPLE>_LINKER 显式指定**真实存在**的 gcc，
+          #      不依赖任何名字匹配（--target 与宿主同名，这一个变量同时覆盖
+          #      build script 的宿主链接和最终 .node 的链接）；
+          #   ② 把缺失的那几个名字补成符号链接，防止有子进程（cc-rs / cmake /
+          #      napi cli）绕开 ① 自己拼名字。
+          # 候选列表里每个都要真的链接一遍才算数——镜像里可能存在
+          # update-alternatives 留下的悬空符号链接。
+          pick_cc() {
+            for cand in "$@"; do
+              command -v "$cand" >/dev/null 2>&1 || continue
+              printf 'int main(void){return 0;}\n' > /tmp/cc_probe.c
+              if "$cand" /tmp/cc_probe.c -o /tmp/cc_probe >/dev/null 2>&1 && /tmp/cc_probe; then
+                command -v "$cand"
+                return 0
+              fi
+              echo "  跳过 $cand（能查到但链接失败）" >&2
+            done
+            return 1
+          }
+          SYS_GCC="$(pick_cc \
+            loongarch64-linux-gnu-gcc-14 loongarch64-linux-gnu-gcc-13 \
+            loongarch64-linux-gnu-gcc-12 loongarch64-linux-gnu-gcc \
+            gcc-14 gcc-13 gcc-12 gcc cc clang-19 clang)" \
+            || { echo "::error::找不到任何可用的 C 编译器/链接器驱动"; exit 1; }
+          SYS_GXX="$(pick_cc \
+            loongarch64-linux-gnu-g++-14 loongarch64-linux-gnu-g++-13 \
+            loongarch64-linux-gnu-g++-12 loongarch64-linux-gnu-g++ \
+            g++-14 g++-13 g++-12 g++ c++ clang++-19 clang++)" || SYS_GXX=""
+          echo "选用 gcc: $SYS_GCC  ($("$SYS_GCC" -dumpmachine 2>/dev/null || echo '?') / $("$SYS_GCC" -dumpversion 2>/dev/null || echo '?'))"
+          if [ -n "$SYS_GXX" ]; then
+            echo "选用 g++: $SYS_GXX"
+          fi
+          echo "/usr/bin/gcc 一览："
+          ls -l /usr/bin/gcc* /usr/bin/*-gcc* 2>/dev/null | head -10 || true
+
+          # 补齐 rustc 想要的名字（/usr/local/bin 在 PATH 里排在 /usr/bin 之前）
+          # 注意别写成 `[ -e x ] || ln -sf`：ln 失败会让 set -e 直接终止脚本，
+          # 而这里只是「锦上添花」，真正的保证是下面的 CARGO_TARGET_..._LINKER。
+          add_alias() {
+            [ -e "/usr/local/bin/$1" ] && return 0
+            ln -sf "$2" "/usr/local/bin/$1" || echo "::warning::无法创建别名 $1（不影响构建）"
+          }
+          for alias in \
+            loongarch64-linux-gnu-gcc-14 loongarch64-linux-gnu-gcc-13 \
+            loongarch64-linux-gnu-gcc-12 loongarch64-linux-gnu-gcc; do
+            add_alias "$alias" "$SYS_GCC"
+          done
+          if [ -n "$SYS_GXX" ]; then
+            for alias in \
+              loongarch64-linux-gnu-g++-14 loongarch64-linux-gnu-g++-13 \
+              loongarch64-linux-gnu-g++-12 loongarch64-linux-gnu-g++; do
+              add_alias "$alias" "$SYS_GXX"
+            done
+          fi
+          hash -r
+
+          TGT_ENV="$(printf '%s' "$TARGET" | tr 'a-z-' 'A-Z_')"
+          export "CARGO_TARGET_${TGT_ENV}_LINKER=$SYS_GCC"
+          echo "CARGO_TARGET_${TGT_ENV}_LINKER=$SYS_GCC"
+          # cc-rs 给 C/C++ 依赖用；不设的话它会自己猜，可能又猜成带版本号的名字
+          export CC="$SYS_GCC"
+          if [ -n "$SYS_GXX" ]; then
+            export CXX="$SYS_GXX"
+          fi
+          # 显式指定后确认 rustc 真的收到（连不上就直接停，别等 27 秒后再看
+          # 一堆 proc-macro 全炸）
+          printf 'int main(){return 0;}\n' > /tmp/rs_link_probe.rs
+          rustc --edition 2021 /tmp/rs_link_probe.rs -o /tmp/rs_link_probe \
+            -C "linker=$SYS_GCC" && /tmp/rs_link_probe \
+            && echo "rustc 链接自检通过"
+          echo "::endgroup::"
+
           echo "::group::构建 napi 模块"
           time node "$YARN_RELEASE" build --target "$TARGET" -- --locked
           ls -lh "skia.${TARGET}.node"
