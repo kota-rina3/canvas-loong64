@@ -265,171 +265,97 @@ jobs:
           node "$YARN_RELEASE" install --immutable --mode=skip-build
           echo "::endgroup::"
 
-          echo "::group::修补 libstdc++ 的 std::to_array"
-          # 同一类报错已经出现两次了：
-          #   SkFontHost_FreeType.cpp:2271  std::to_array<CommonWeights>({...})
-          #   SkSVGDOM.cpp:249             std::to_array<SortedDictionaryEntry<...>>({...})
-          # 都是
-          #   error: call to implicitly-deleted default constructor of 'array<..., N>'
-          #   error: object of type 'X' cannot be assigned because its copy assignment
-          #          operator is implicitly deleted
+          echo "::group::为 std::to_array 补 conforming 实现（不动系统头）"
+          # 这版 libstdc++（/usr/include/c++/12/array:470/475）的 std::to_array 还是
+          # 「先默认构造 array、再逐个拷贝赋值」的老实现。元素类型只要带 const 成员
+          # （skia 的 CommonWeights、SortedDictionaryEntry<...>），默认构造和拷贝赋值
+          # 都被隐式删除，必然编不过。上游 GCC 11.1 起就换成 index_sequence 聚合初始化，
+          # 上游 CI 又一直用 -stdlib=libc++，所以上游从没暴露过这个问题。
           #
-          # 根因不是 clang，也不是 skia 写错：容器里这版 libstdc++（头文件在
-          # /usr/include/c++/12/array）的 std::to_array 还是老实现——
-          # 「先默认构造 array，再逐个拷贝赋值」：
-          #     array<remove_cv_t<_Tp>, _Nm> __arr;        <- array:470
-          #     __arr._M_elems[__i] = __a[__i];            <- array:475
-          # 于是元素类型只要有 const 成员（默认构造 + 拷贝赋值都被隐式删除）就编不过。
-          # 上游 GCC 从 11.1 起所有版本的 to_array 都是 conforming 的（用
-          # index_sequence 直接聚合初始化），所以这是这版头文件自己的私货。
-          #
-          # 逐个改 skia 源码治不了根：每撞一处就要再等几个小时。这里直接把 to_array
-          # 的函数体换成 conforming 实现，一次覆盖所有同类调用点（源码一行不动）。
-          # 改完立刻用一个复刻报错现场的 TU 编译验证——验不过就退出，
-          # 绝不会带着坏头文件跑进四小时的构建。
-          HDR=$(CCACHE_DISABLE=1 bash -c "echo '#include <array>' | clang++ -std=c++20 -x c++ -E -H - 2>&1 >/dev/null" \
-                | grep -oE '/[^ ]*/array$' | head -1 || true)
-          if [ -z "${HDR:-}" ]; then
-            HDR=$(ls /usr/include/c++/*/array 2>/dev/null | tail -1 || true)
-          fi
-          if [ -z "${HDR:-}" ]; then
-            echo "::error::找不到 <array> 头文件"
+          # 前三版都在「文本修改系统头」上打转，全部卡在同一件事：这版头的版式
+          # （#if 分支顺序、内层 if 块、缩进、是否已有 conforming 分支）只能靠猜，
+          # 猜错就是静默跳过或改错位置。这次系统头一个字都不动：
+          #   1) 写一个 compat 头，正常包含真正的 <array>，再在 namespace std 里补一份
+          #      conforming 的 canvas_compat_to_array；
+          #   2) 用宏把 to_array 改名成 canvas_compat_to_array，于是 skia 里所有
+          #      std::to_array<X>({...}) 自动走到这份实现；
+          #   3) 用编译器包装脚本给每个 C++ TU 强制 -include 这个头。
+          # 不解析头文件、不依赖版式；坏的那个 to_array 依然在，但不会再被任何调用选中。
+          mkdir -p /opt/compat
+          cat > /opt/compat/canvas_array_compat.h <<'HDR_EOF'
+          // canvas-loong64：为 deepin/loongson 这版 libstdc++ 补一个 conforming 的
+          // std::to_array。只在 C++20 及以上生效，C++17 及以下完全惰性。
+          #if defined(__cplusplus) && __cplusplus >= 202002L
+          #ifndef CANVAS_TO_ARRAY_COMPAT
+          #define CANVAS_TO_ARRAY_COMPAT 1
+
+          #include <array>
+          #include <cstddef>
+          #include <type_traits>
+          #include <utility>
+
+          namespace std {
+
+          template <typename _Tp, size_t _Nm>
+          constexpr array<remove_cv_t<_Tp>, _Nm> canvas_compat_to_array(_Tp (&__a)[_Nm]) {
+              return [&__a]<size_t... _Idx>(index_sequence<_Idx...>) {
+                  return array<remove_cv_t<_Tp>, _Nm>{{__a[_Idx]...}};
+              }(make_index_sequence<_Nm>{});
+          }
+
+          template <typename _Tp, size_t _Nm>
+          constexpr array<remove_cv_t<_Tp>, _Nm> canvas_compat_to_array(_Tp (&&__a)[_Nm]) {
+              return [&__a]<size_t... _Idx>(index_sequence<_Idx...>) {
+                  return array<remove_cv_t<_Tp>, _Nm>{{std::move(__a[_Idx])...}};
+              }(make_index_sequence<_Nm>{});
+          }
+
+          }  // namespace std
+
+          // 必须放在最后：让本头之后的所有代码（含 skia 的调用点）都改走上面这份实现
+          #define to_array canvas_compat_to_array
+
+          #endif  // CANVAS_TO_ARRAY_COMPAT
+          #endif  // __cplusplus >= 202002L
+          HDR_EOF
+
+          # 编译器包装：编译/预处理阶段注入 compat 头。
+          # skia 的 gn 用 cc="clang"/cxx="clang++" 从 PATH 取编译器，所以包同名命令即可；
+          # 若 ccache shim 已在 PATH 上，就包在它外面（先 ccache、后真编译器）。
+          # 链接阶段不注入：clang 对没参与编译的 -include 会报
+          # "argument unused during compilation"，万一某处开了 -Werror 就会翻车。
+          REAL_CC="$(command -v clang)"
+          REAL_CXX="$(command -v clang++ || command -v clang)"
+          echo "包装 clang   -> ${REAL_CC}"
+          echo "包装 clang++ -> ${REAL_CXX}"
+          mkdir -p /opt/compat/bin
+          mk_wrap() {
+            cat > "/opt/compat/bin/$1" <<WRAP_EOF
+          #!/bin/sh
+          for a in "\$@"; do
+            case "\$a" in
+              -c|-E|-S|-fsyntax-only)
+                exec $2 -include /opt/compat/canvas_array_compat.h "\$@"
+                ;;
+            esac
+          done
+          exec $2 "\$@"
+          WRAP_EOF
+            chmod +x "/opt/compat/bin/$1"
+          }
+          mk_wrap clang "$REAL_CC"
+          mk_wrap clang++ "$REAL_CXX"
+          export PATH="/opt/compat/bin:${PATH}"
+
+          # 确认包装真的生效：宏没进 TU 就立刻失败，别等四小时后才发现
+          if ! echo '#include <array>' | clang++ -std=c++20 -x c++ -E -dM - 2>/dev/null \
+              | grep -q 'CANVAS_TO_ARRAY_COMPAT'; then
+            echo "::error::编译器包装未生效（-include 没进到 TU 里）"
             exit 1
           fi
-          echo "array 头文件: ${HDR}"
-          python3 - "$HDR" <<'ARRAY_PY'
-          import pathlib
-          import re
-          import sys
+          echo "编译器包装已生效：CANVAS_TO_ARRAY_COMPAT 已定义"
 
-          hdr = pathlib.Path(sys.argv[1])
-          src = hdr.read_text()
-
-          # 前两版都栽在「定位」上，记录一下教训：
-          #   1) 按签名 src.find('to_array(_Tp (&__a)[_Nm])') 定位 → 命中的是该签名
-          #      在文件里第一次出现的位置（不是报错的那段），配合「函数体里有
-          #      index_sequence 就算已修」的判定，直接假 already 跳过。
-          #   2) 按 '__arr._M_elems[__i] =' 反查最近的 {...} → GCC 12 的 loop 版本
-          #      外面还包了一层
-          #          if (__builtin_is_constant_evaluated()) { for (...) __arr._M_elems[__i] = ...; }
-          #      大括号配对拿到的是这个**内层**块而不是函数体，外层守卫于是判定
-          #      「函数体里没有 to_array」，一处都没改，还打印「已是 conforming」。
-          #
-          # 这一版不再猜：直接枚举所有 to_array 的**定义**（正则 + 排除
-          # __to_array），取签名右括号之后、分号之前的那个 '{' 作为函数体起点，
-          # 立刻做大括号配对得到完整函数体。是不是要修，看函数体里有没有
-          # '__arr._M_elems[__i] ='（老实现的逐个赋值），与 #if 分支、内层块、
-          # 签名写法都无关。
-          SIG = re.compile(r'(?<![\w_])to_array\s*\(')
-          ASSIGN = '_M_elems[__i] ='
-          MARK = 'make_index_sequence<_Nm>{}'
-
-
-          def line_of(text, pos):
-              return text.count('\n', 0, pos) + 1
-
-
-          def brace_end(text, open_pos):
-              depth = 0
-              for k in range(open_pos, len(text)):
-                  if text[k] == '{':
-                      depth += 1
-                  elif text[k] == '}':
-                      depth -= 1
-                      if depth == 0:
-                          return k
-              return -1
-
-
-          def make_body(move):
-              expr = 'std::move(__a[_Idx])' if move else '__a[_Idx]'
-              return (
-                  '{\n'
-                  '      // patched: conforming 实现，不再要求元素可默认构造/可拷贝赋值\n'
-                  '      return [&__a]<size_t... _Idx>(index_sequence<_Idx...>) {\n'
-                  '        return array<remove_cv_t<_Tp>, _Nm>{{ ' + expr + '... }};\n'
-                  '      }(make_index_sequence<_Nm>{});\n'
-                  '    }'
-              )
-
-
-          patched = 0
-          cursor = 0
-          while True:
-              m = SIG.search(src, cursor)
-              if not m:
-                  break
-              ob = src.find('{', m.end())
-              if ob < 0:
-                  break
-              # 签名与 '{' 之间出现 ';' → 这是声明或调用，不是定义
-              semi = src.find(';', m.end())
-              if 0 <= semi < ob:
-                  cursor = m.end()
-                  continue
-              cb = brace_end(src, ob)
-              if cb < 0:
-                  sys.exit('to_array 的函数体大括号不配对，放弃修补')
-              body = src[ob:cb + 1]
-              if ASSIGN not in body or MARK in body:
-                  cursor = cb + 1
-                  continue
-              # 左右值重载：右值版本的循环里是 std::move(__a[__i])
-              move = 'std::move(__a[__i])' in body
-              ln = line_of(src, ob)
-              src = src[:ob] + make_body(move) + src[cb + 1:]
-              patched += 1
-              print('  已修补 to_array（第 %d 行，%s值重载）' % (ln, '右' if move else '左'))
-
-          # 复核：改完不该再有任何 to_array 函数体里留着老实现
-          leftover = []
-          cursor = 0
-          while True:
-              m = SIG.search(src, cursor)
-              if not m:
-                  break
-              ob = src.find('{', m.end())
-              semi = src.find(';', m.end())
-              if ob < 0:
-                  break
-              if 0 <= semi < ob:
-                  cursor = m.end()
-                  continue
-              cb = brace_end(src, ob)
-              if cb < 0:
-                  break
-              if ASSIGN in src[ob:cb + 1]:
-                  leftover.append(line_of(src, ob))
-              cursor = cb + 1
-
-          if leftover:
-              sys.exit('还有 to_array 保留着老实现（第 %s 行），补丁未覆盖，放弃'
-                       % ', '.join(map(str, leftover)))
-
-          if patched == 0:
-              if MARK in src:
-                  print('to_array 已是 conforming 实现，跳过')
-              else:
-                  sys.exit('<array> 里既没有 conforming 的 to_array，也没有可识别的老实现，'
-                           '补丁锚点失效：请把这个头的 to_array 段贴出来')
-          elif '#include <bits/utility.h>' not in src and '#include <utility>' not in src:
-              # 替换体用到 index_sequence。GCC 13 的 <array> 会显式 include
-              # <bits/utility.h>（注释就写着 std::index_sequence），这版老的未必有；
-              # 按磁盘上真实存在的头来补，绝不 include 一个不存在的文件。
-              inc = ('#include <bits/utility.h>'
-                     if (hdr.parent / 'bits' / 'utility.h').exists()
-                     else '#include <utility>')
-              anchor = src.find('\nnamespace std')
-              if anchor < 0:
-                  sys.exit('<array> 里找不到 namespace std，无法插入 index_sequence 的头')
-              src = src[:anchor] + '\n' + inc + '  // patched: std::index_sequence\n' + src[anchor:]
-              print('已补上 ' + inc)
-
-          if patched:
-              hdr.write_text(src)
-              print('to_array 共修补 %d 处' % patched)
-          ARRAY_PY
-          # 编译自检：直接复刻两次报错的类型形态（const 成员 + const 函数指针成员）
+          # 自检 1：复刻两次报错的类型形态（const 成员 + const 函数指针成员），必须编过
           cat > /tmp/to_array_check.cpp <<'CPP_EOF'
           #include <array>
           #include <cstddef>
@@ -465,7 +391,22 @@ jobs:
           CPP_EOF
           clang++ -std=c++20 -fsyntax-only /tmp/to_array_check.cpp
           echo "std::to_array 自检通过"
-          # 顺便列出 skia 里所有 std::to_array 调用点，方便下次一眼确认覆盖面
+
+          # 自检 2：C++17 的 C++ TU 和 C 的 TU 都不能被这个 compat 头影响
+          printf '#include <array>\nint main() { return 0; }\n' > /tmp/cxx17_check.cpp
+          clang++ -std=c++17 -fsyntax-only /tmp/cxx17_check.cpp
+          printf 'int x;\n' > /tmp/c_check.c
+          clang -fsyntax-only /tmp/c_check.c
+          echo "C++17 / C 均不受影响"
+
+          # 诊断：把系统头里 to_array 的位置打进日志，方便日后比对（不影响结果）
+          for f in /usr/include/c++/*/array; do
+            if [ -f "$f" ]; then
+              echo "--- ${f}"
+              grep -n 'to_array' "$f" | head -10 || true
+            fi
+          done
+          # 顺便列出 skia 里所有 std::to_array 调用点，确认覆盖面
           grep -rn 'std::to_array' skia/src skia/include skia/modules 2>/dev/null | head -20 || true
           echo "::endgroup::"
 
